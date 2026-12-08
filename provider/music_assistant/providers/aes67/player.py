@@ -5,13 +5,12 @@ from __future__ import annotations
 import time
 from typing import TYPE_CHECKING, cast
 
-from music_assistant_models.config_entries import ConfigEntry
-from music_assistant_models.enums import PlaybackState, PlayerFeature
+from music_assistant_models.enums import ContentType, PlaybackState, PlayerFeature, ProtocolRole
 from music_assistant_models.errors import PlayerCommandFailed, PlayerUnavailableError
 from music_assistant_models.player import DeviceInfo
 
-from music_assistant.constants import CONF_ENTRY_OUTPUT_CODEC
-from music_assistant.models.player import Player, PlayerMedia
+from music_assistant.models.player import PlayerMedia
+from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 
 from .client import SenderError
 from .constants import DOMAIN, POLL_INTERVAL_IDLE, POLL_INTERVAL_PLAYING
@@ -22,23 +21,20 @@ if TYPE_CHECKING:
     from .client import SenderClient
     from .provider import AES67Provider
 
-# the sender reads WAV: raw PCM with the format in its header, at the stream's rate
-CONF_ENTRY_OUTPUT_CODEC_WAV = ConfigEntry.from_dict(
-    {**CONF_ENTRY_OUTPUT_CODEC.to_dict(), "default_value": "wav", "hidden": True}
-)
 
-
-class AES67Player(Player):
+class AES67Player(PlayerProtocol):
     """A player whose audio leaves as an AES67 stream."""
 
-    def __init__(self, provider: AES67Provider, player_id: str) -> None:
+    _attr_role = ProtocolRole.NATIVE
+
+    def __init__(self, provider: AES67Provider, protocol_id: str) -> None:
         """
         Initialize the player.
 
         :param provider: The provider instance this output belongs to.
-        :param player_id: The player (and sender output) id.
+        :param protocol_id: The protocol (and sender output) id.
         """
-        super().__init__(provider, player_id)
+        super().__init__(provider, protocol_id)
         output = provider.output
         self._attr_name = output["name"]
         self._attr_supported_features = {
@@ -49,8 +45,7 @@ class AES67Player(Player):
             PlayerFeature.SET_MEMBERS,
             PlayerFeature.GAPLESS_PLAYBACK,
         }
-        rate = int(output["sample_rate"])
-        self._attr_supported_sample_rates = [(rate, 16), (rate, 24)]
+        self._sample_rate = int(output["sample_rate"])
         session = output["session_name"] or output["name"]
         self._attr_device_info = DeviceInfo(
             model="AES67 output",
@@ -65,16 +60,22 @@ class AES67Player(Player):
         self._attr_available = True
 
     @property
-    def _client(self) -> SenderClient:
-        return cast("AES67Provider", self.provider).client
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return WAV at the stream's rate: the sender reads PCM with its format in the header."""
+        return [PlayableFormat(ContentType.WAV, (self._sample_rate,), (16, 24))]
+
+    @property
+    def declares_supported_sample_rates(self) -> bool:
+        """Return True: the stream has one fixed rate, set up with the output."""
+        return True
 
     @property
     def can_group_with(self) -> set[str]:
         """Return the other AES67 outputs: one sender plays them all in sync."""
         return {
-            player.player_id
-            for player in self.mass.players.iter_players()
-            if player.provider.domain == DOMAIN and player.player_id != self.player_id
+            protocol.protocol_id
+            for protocol in self.mass.players.iter_protocols()
+            if protocol.provider.domain == DOMAIN and protocol.protocol_id != self.protocol_id
         }
 
     @property
@@ -84,19 +85,15 @@ class AES67Player(Player):
             return POLL_INTERVAL_PLAYING
         return POLL_INTERVAL_IDLE
 
-    async def get_config_entries(self) -> list[ConfigEntry]:
-        """Return the player's config entries."""
-        return [CONF_ENTRY_OUTPUT_CODEC_WAV]
-
     async def play_media(self, media: PlayerMedia) -> None:
         """
         Play media on the output and on the members of its group.
 
         :param media: The media to play.
         """
-        url = await self.mass.streams.resolve_stream_url(self.player_id, media)
-        members = [pid for pid in self.group_members if pid != self.player_id]
-        await self._command(self._client.play(self.player_id, url, members))
+        url = await self.mass.streams.resolve_stream_url(self.protocol_id, media)
+        members = [pid for pid in self.group_members if pid != self.protocol_id]
+        await self._command(self._client.play(self.protocol_id, url, members))
         self._attr_current_media = media
         self._attr_playback_state = PlaybackState.PLAYING
         self._attr_elapsed_time = 0
@@ -110,7 +107,7 @@ class AES67Player(Player):
 
     async def stop(self) -> None:
         """Stop the output and its group."""
-        await self._command(self._client.stop(self.player_id))
+        await self._command(self._client.stop(self.protocol_id))
         self._attr_playback_state = PlaybackState.IDLE
         self._attr_current_media = None
         self._attr_active_source = None
@@ -133,7 +130,7 @@ class AES67Player(Player):
 
         :param volume_level: The volume, 0 to 100.
         """
-        await self._command(self._client.set_volume(self.player_id, level=volume_level))
+        await self._command(self._client.set_volume(self.protocol_id, level=volume_level))
         self._attr_volume_level = volume_level
         self.update_state()
 
@@ -143,7 +140,7 @@ class AES67Player(Player):
 
         :param muted: The new mute state.
         """
-        await self._command(self._client.set_volume(self.player_id, muted=muted))
+        await self._command(self._client.set_volume(self.protocol_id, muted=muted))
         self._attr_volume_muted = muted
         self.update_state()
 
@@ -163,26 +160,30 @@ class AES67Player(Player):
             members[member_id] = None
         for member_id in player_ids_to_remove or []:
             members.pop(member_id, None)
-            if member := self.mass.players.get_player(member_id):
+            if member := self.mass.players.get_protocol(member_id):
                 await member.stop()
-        others = [pid for pid in members if pid != self.player_id]
-        self._attr_group_members = [self.player_id, *others] if others else []
+        others = [pid for pid in members if pid != self.protocol_id]
+        self._attr_group_members = [self.protocol_id, *others] if others else []
         self.update_state()
         for member_id in [*(player_ids_to_add or []), *(player_ids_to_remove or [])]:
-            if (member := self.mass.players.get_player(member_id)) is not None:
+            if (member := self.mass.players.get_protocol(member_id)) is not None:
                 member.update_state()
-        if player_ids_to_add and self._attr_playback_state == PlaybackState.PLAYING:
+        if (
+            player_ids_to_add
+            and self._attr_playback_state == PlaybackState.PLAYING
+            and self.player is not None
+        ):
             # the sender starts a group together; restart so the new members join in sync
             self.mass.create_task(
-                self.mass.players.cmd_resume(self.player_id),
-                task_id=f"aes67_regroup_resume_{self.player_id}",
+                self.mass.players.cmd_resume(self.player.player_id),
+                task_id=f"aes67_regroup_resume_{self.protocol_id}",
                 abort_existing=True,
             )
 
     async def poll(self) -> None:
         """Read the output's state from the sender."""
         try:
-            state = await self._client.get_output(self.player_id)
+            state = await self._client.get_output(self.protocol_id)
         except SenderError as err:
             if self._attr_available:
                 self.logger.warning("AES67 Sender unreachable: %s", err)
@@ -214,3 +215,7 @@ class AES67Player(Player):
                 self.update_state()
                 raise PlayerUnavailableError(str(err)) from err
             raise PlayerCommandFailed(str(err)) from err
+
+    @property
+    def _client(self) -> SenderClient:
+        return cast("AES67Provider", self.provider).client

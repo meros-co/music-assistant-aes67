@@ -61,7 +61,7 @@ class AES67Provider(PlayerProvider):
 
     async def discover_players(self) -> None:
         """Register the one player this instance is."""
-        if self.mass.players.get_player(self.player_id):
+        if self.get_protocol(self.player_id):
             return
         await self.mass.players.register(AES67Player(self, self.player_id))
 
@@ -72,8 +72,8 @@ class AES67Provider(PlayerProvider):
         :param is_removed: True when the provider was removed: the output is then
             deleted from the sender, which stops its stream.
         """
-        for player in self.players:
-            await self.mass.players.unregister(player.player_id)
+        for protocol in self.protocols:
+            await self.mass.players.unregister(protocol.protocol_id)
         if is_removed:
             try:
                 await self.client.delete_output(self.player_id)

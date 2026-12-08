@@ -7,7 +7,7 @@ from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from music_assistant_models.enums import PlaybackState, PlayerFeature
+from music_assistant_models.enums import ContentType, PlaybackState, PlayerFeature
 from music_assistant_models.errors import (
     PlayerCommandFailed,
     PlayerUnavailableError,
@@ -64,11 +64,12 @@ def provider() -> MagicMock:
     config.player_type = None
     config.get_value = MagicMock(return_value=None)
     prov.mass.config.get_base_player_config.return_value = config
+    prov.mass.config.get_base_protocol_config.return_value = config
     return prov
 
 
-def _player(provider: MagicMock, player_id: str = "aes67_00000001") -> AES67Player:
-    player = AES67Player(provider, player_id)
+def _player(provider: MagicMock, protocol_id: str = "aes67_00000001") -> AES67Player:
+    player = AES67Player(provider, protocol_id)
     player.update_state = MagicMock()  # type: ignore[misc,method-assign]
     return player
 
@@ -90,15 +91,16 @@ def test_features_and_device_info(provider: MagicMock) -> None:
     assert player.device_info.model_id == "Lobby @ 239.69.1.10:5004"
     # no IP identifier: a multicast group must never link players across protocols
     assert not player.device_info.identifiers
-    assert player._attr_supported_sample_rates == [(48000, 16), (48000, 24)]
 
 
-async def test_output_codec_is_wav(provider: MagicMock) -> None:
-    """The sender reads WAV, so the codec is fixed to it."""
-    entries = await _player(provider).get_config_entries()
-    codec = next(e for e in entries if e.key == "output_codec")
-    assert codec.default_value == "wav"
-    assert codec.hidden
+def test_plays_wav_at_the_stream_rate(provider: MagicMock) -> None:
+    """The sender reads WAV at the stream's one rate, so that is all the player plays."""
+    player = _player(provider)
+    [playable] = player.playable_formats
+    assert playable.codec == ContentType.WAV
+    assert playable.sample_rates == (48000,)
+    assert playable.bit_depths == (16, 24)
+    assert player.declares_supported_sample_rates
 
 
 async def test_play_media_hands_the_url_and_group_to_the_sender(provider: MagicMock) -> None:
@@ -153,7 +155,7 @@ async def test_poll_follows_the_sender(provider: MagicMock) -> None:
     assert player.poll_interval == 1
     provider.client.get_output.return_value = _state(state="idle")
     await player.poll()
-    assert player.state.playback_state == PlaybackState.IDLE
+    assert player.playback_state == PlaybackState.IDLE
     assert player.poll_interval == 10
     provider.client.get_output.side_effect = SenderError("down")
     await player.poll()
@@ -163,9 +165,9 @@ async def test_poll_follows_the_sender(provider: MagicMock) -> None:
 def test_groups_with_other_aes67_outputs(provider: MagicMock) -> None:
     """Every other AES67 output is a grouping candidate; other providers are not."""
     player = _player(provider)
-    other = SimpleNamespace(player_id="aes67_00000002", provider=SimpleNamespace(domain="aes67"))
-    foreign = SimpleNamespace(player_id="cast_1", provider=SimpleNamespace(domain="chromecast"))
-    provider.mass.players.iter_players.return_value = [player, other, foreign]
+    other = SimpleNamespace(protocol_id="aes67_00000002", provider=SimpleNamespace(domain="aes67"))
+    foreign = SimpleNamespace(protocol_id="cast_1", provider=SimpleNamespace(domain="chromecast"))
+    provider.mass.players.iter_protocols.return_value = [player, other, foreign]
     assert player.can_group_with == {"aes67_00000002"}
 
 
@@ -173,10 +175,12 @@ async def test_set_members_restarts_a_playing_group(provider: MagicMock) -> None
     """Adding members to a playing group restarts it so they start in sync."""
     player = _player(provider)
     player._attr_playback_state = PlaybackState.PLAYING
-    provider.mass.players.get_player.return_value = None
+    player._player = MagicMock(player_id="lobby")
+    provider.mass.players.get_protocol.return_value = None
     await player.set_members(player_ids_to_add=["aes67_00000002"])
     assert player._attr_group_members == ["aes67_00000001", "aes67_00000002"]
     provider.mass.create_task.assert_called_once()
+    provider.mass.players.cmd_resume.assert_called_once_with("lobby")
     await player.set_members(player_ids_to_remove=["aes67_00000002"])
     assert player._attr_group_members == []
 
@@ -219,7 +223,8 @@ async def test_removing_the_provider_removes_the_output() -> None:
     prov.client = MagicMock()
     prov.client.delete_output = AsyncMock()
     mass = cast("MagicMock", prov.mass)
-    mass.players.iter_players.return_value = []
+    prov.get_protocol = MagicMock(return_value=None)  # type: ignore[method-assign]
+    mass.players.iter_protocols.return_value = []
     mass.players.unregister = AsyncMock()
     await prov.unload(is_removed=False)
     prov.client.delete_output.assert_not_awaited()
