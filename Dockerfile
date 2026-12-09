@@ -8,7 +8,7 @@ COPY vendor vendor
 COPY sender sender
 # Home Assistant may clone this repository without its submodule: fetch
 # libaes67 at the pinned commit when it is missing.
-ARG AES67_COMMIT=b2562d6b453d8c08e167eb5fa6c78f3d697d555e
+ARG AES67_COMMIT=1938374555633e351abfacadbd567d2f2a624215
 RUN if [ ! -f vendor/aes67/aes67/src/rtp.c ]; then \
         rm -rf vendor/aes67 \
         && git clone https://github.com/meros-co/aes67.git vendor/aes67 \
