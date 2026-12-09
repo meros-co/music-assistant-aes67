@@ -26,6 +26,9 @@ use crate::wav::WavReader;
 /// How far ahead of now an HTTP stream starts: time to fill the buffer.
 pub const HTTP_PREROLL_MS: u64 = 300;
 
+/// The outputs a session plays on, each with the generation it started at.
+pub type SessionOutputs = Vec<(Arc<Output>, u64)>;
+
 #[derive(Debug, Serialize)]
 pub struct OutputStatus {
     pub id: String,
@@ -366,7 +369,7 @@ impl Engine {
         members: &[String],
         start: MediaTime,
         url: Option<String>,
-    ) -> Result<(u64, Vec<(Arc<Output>, u64)>), String> {
+    ) -> Result<(u64, SessionOutputs), String> {
         let mut ids = vec![leader.to_string()];
         for m in members {
             if !ids.contains(m) {

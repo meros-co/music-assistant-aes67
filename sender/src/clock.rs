@@ -134,6 +134,10 @@ impl OffsetFilter {
         self.window.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.window.is_empty()
+    }
+
     pub fn add(&mut self, t: i64, offset: f64) -> FilterEvent {
         if self.window.last().is_some_and(|&(lt, _)| t <= lt) {
             return FilterEvent::Duplicate;

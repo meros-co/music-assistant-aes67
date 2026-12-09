@@ -96,7 +96,12 @@ fn recv(s: &UdpSocket, channels: usize) -> Option<Packet> {
     let h = ffi::parse_header(&buf[..n])?;
     let payload = &buf[ffi::RTP_HEADER_BYTES..n];
     assert_eq!(payload.len() % (3 * channels), 0);
-    let samples = payload.chunks_exact(3).map(ffi::l24_to_i32).collect();
+    let samples = payload
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|s| ffi::l24_to_i32(s))
+        .collect();
     Some(Packet { h, samples })
 }
 

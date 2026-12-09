@@ -136,6 +136,8 @@ impl Sendspin {
     fn accept(&self, stream: TcpStream) {
         let _ = stream.set_nodelay(true);
         let mut chosen: Option<Arc<ClientCtx>> = None;
+        // tungstenite's handshake Callback fixes the error type; it can't be boxed.
+        #[allow(clippy::result_large_err)]
         let callback = |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
             if req.headers().contains_key("origin") {
                 return Err(reject(StatusCode::FORBIDDEN));
