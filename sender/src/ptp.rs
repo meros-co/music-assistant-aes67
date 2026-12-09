@@ -146,6 +146,7 @@ fn poll(cfg: &PtpConfig, clock: &Clock, stop: &AtomicBool, mut alive: impl FnMut
     let mut own_identity: Option<[u8; 8]> = None;
     let mut timescale = crate::clock::DEFAULT_UTC_OFFSET_S;
     let mut tick: u64 = 0;
+    let mut seen_gm: Option<bool> = None;
     while alive() && !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(250));
         tick += 1;
@@ -179,11 +180,26 @@ fn poll(cfg: &PtpConfig, clock: &Clock, stop: &AtomicBool, mut alive: impl FnMut
             .map(|d| pmc::parse_time_status(&d))
         {
             Ok(Some(ts)) => {
-                let we_are_gm = own_identity == Some(ts.gm_identity);
+                let (gm_present, we_are_gm) =
+                    grandmaster(cfg.role, own_identity, ts.gm_identity, ts.gm_present);
+                if tick >= NO_GM_WARN_TICKS && seen_gm != Some(gm_present) {
+                    if gm_present {
+                        log::info(&format!(
+                            "following PTP grandmaster {}",
+                            crate::clock::format_clock_identity(&ts.gm_identity)
+                        ));
+                    } else {
+                        log::warn(&format!(
+                            "no PTP grandmaster on {} (domain {}): not locked; streams are timed by this host's clock",
+                            cfg.interface, cfg.domain
+                        ));
+                    }
+                    seen_gm = Some(gm_present);
+                }
                 clock.update(&PtpSample {
                     ingress_ns: ts.ingress_time_ns,
                     master_offset_ns: ts.master_offset_ns,
-                    gm_present: ts.gm_present || we_are_gm,
+                    gm_present,
                     gm_identity: ts.gm_identity,
                     timescale_offset_s: timescale,
                     we_are_gm,
@@ -195,6 +211,30 @@ fn poll(cfg: &PtpConfig, clock: &Clock, stop: &AtomicBool, mut alive: impl FnMut
                 clock.lose();
             }
         }
+    }
+}
+
+/// Polls (250 ms each) before a missing grandmaster is reported: ptp4l needs a few
+/// Announce intervals to find one.
+#[cfg(unix)]
+const NO_GM_WARN_TICKS: u64 = 40;
+
+/// Whether a grandmaster is present, and whether it is this host's ptp4l. With no
+/// grandmaster on the network ptp4l names its own clock as the best master; only a
+/// ptp4l allowed to lead (`leader_if_none`) is then really the grandmaster. A
+/// follower has none, and is not locked.
+fn grandmaster(
+    role: PtpRole,
+    own: Option<[u8; 8]>,
+    gm: [u8; 8],
+    reported_present: bool,
+) -> (bool, bool) {
+    let own_clock = own == Some(gm);
+    if own_clock {
+        let leads = role == PtpRole::LeaderIfNone;
+        (leads, leads)
+    } else {
+        (reported_present, false)
     }
 }
 
@@ -210,6 +250,38 @@ fn poll(_cfg: &PtpConfig, clock: &Clock, stop: &AtomicBool, mut alive: impl FnMu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_follower_on_its_own_clock_has_no_grandmaster() {
+        let own = [1, 2, 3, 4, 5, 6, 7, 8];
+        let core = [9; 8];
+        // No grandmaster on the network: ptp4l names its own clock.
+        assert_eq!(
+            grandmaster(PtpRole::Follower, Some(own), own, false),
+            (false, false)
+        );
+        assert_eq!(
+            grandmaster(PtpRole::Follower, Some(own), own, true),
+            (false, false)
+        );
+        assert_eq!(
+            grandmaster(PtpRole::LeaderIfNone, Some(own), own, false),
+            (true, true)
+        );
+        // A grandmaster elsewhere on the network.
+        assert_eq!(
+            grandmaster(PtpRole::Follower, Some(own), core, true),
+            (true, false)
+        );
+        assert_eq!(
+            grandmaster(PtpRole::LeaderIfNone, Some(own), core, true),
+            (true, false)
+        );
+        assert_eq!(
+            grandmaster(PtpRole::Follower, None, core, false),
+            (false, false)
+        );
+    }
 
     #[test]
     fn follower_config_never_steers_and_never_leads() {
