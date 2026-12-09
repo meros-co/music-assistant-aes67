@@ -14,7 +14,14 @@ fn main() {
         println!("cargo:rerun-if-changed={}", path.display());
         build.file(path);
     }
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if os == "linux" {
+        // -std=c11 hides POSIX names such as O_CLOEXEC in glibc's headers (musl shows
+        // them anyway); ids.c needs them. Not on the BSDs or macOS, where it would hide
+        // arc4random_buf.
+        build.define("_POSIX_C_SOURCE", "200809L");
+    }
+    if os == "windows" {
         build.define("_CRT_SECURE_NO_WARNINGS", None);
         // ids.c takes its key from the system random generator.
         println!("cargo:rustc-link-lib=bcrypt");
